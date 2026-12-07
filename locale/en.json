@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "External Agent Yi Agent",
+    "description": "Third-party driver integrating local yi-agent (yi-agent app-server) into DeepSeek Harness with live model/effort discovery, streaming, approvals, images, and turn/interject steering."
+  }
+}

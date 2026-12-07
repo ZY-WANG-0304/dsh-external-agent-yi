@@ -1,0 +1,57 @@
+{
+  "name": "dsh-external-agent-yi",
+  "version": "0.1.0-alpha.1",
+  "type": "module",
+  "description": "Standalone third-party DeepSeek Harness external coding agent driver for yi-agent (yi-agent app-server)",
+  "license": "MIT",
+  "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZY-WANG-0304/dsh-external-agent-yi.git"
+  },
+  "homepage": "https://github.com/ZY-WANG-0304/dsh-external-agent-yi#readme",
+  "bugs": {
+    "url": "https://github.com/ZY-WANG-0304/dsh-external-agent-yi/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "external-agent",
+    "yi-agent"
+  ],
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./driver": "./src/driver.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.png",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "locale",
+    "cordis.patch.yml",
+    "icon.png",
+    "icon-64.png",
+    "LICENSE",
+    "README.md"
+  ],
+  "icon": "./icon.png",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "dsh-hybrid-agent-loop": ">=0.1.0-alpha.1"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.3"
+  }
+}

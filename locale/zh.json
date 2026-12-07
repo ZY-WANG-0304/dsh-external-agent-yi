@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "外部智能体 Yi Agent",
+    "description": "第三方驱动插件：接入本机 yi-agent（yi-agent app-server）作为 DSH 编码代理，支持实时模型与推理档位探测、流式输出、工具审批、图片附件与回合中插话。"
+  }
+}

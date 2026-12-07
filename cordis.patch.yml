@@ -1,0 +1,10 @@
+# Standalone third-party Yi Agent driver bundle for DeepSeek Harness.
+# Requires `dsh-external-agents` (specifically `dsh-hybrid-agent-loop` providing
+# `ctx.externalAgents`) to be installed in the same DSH profile.
+
+- insert:
+    - id: external-agent-yi
+      name: 'dsh-external-agent-yi'
+      config:
+        discoverOnStart: true
+        exposeUnavailable: false

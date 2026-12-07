@@ -1,0 +1,458 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  YI_AGENT_ICON_SVG,
+  YI_AGENT_ICON_URL,
+  buildYiInputBlocks,
+  buildYiSpawnArgs,
+  createYiAgentDriver,
+  extractEffortList,
+  readYiModelsCatalog,
+} from '../src/driver.mjs';
+import * as runtimeKit from 'dsh-external-agent-providers/runtime-kit';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pkgRoot = resolve(here, '..');
+
+function createFakeYiAppServer(dir) {
+  const scriptPath = join(dir, 'fake-yi-agent.mjs');
+  const logPath = join(dir, 'rpc-log.jsonl');
+  const script = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const logPath = ${JSON.stringify(logPath)};
+const args = process.argv.slice(2);
+appendFileSync(logPath, JSON.stringify({ event: 'spawn', args }) + '\\n');
+
+const rl = createInterface({ input: process.stdin });
+const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+
+let activeThread = '';
+let waitingApprovalResolve = null;
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  appendFileSync(logPath, JSON.stringify({ event: 'rx', msg }) + '\\n');
+
+  if (!msg.method && msg.id === 'perm-1' && waitingApprovalResolve) {
+    const r = waitingApprovalResolve;
+    waitingApprovalResolve = null;
+    r(msg.result);
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, serverInfo: { name: 'fake-yi', version: '0.1.20' } } });
+    return;
+  }
+  if (msg.method === 'model/list') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        default_model: 'yi/deepseek-reasoner',
+        models: [
+          { name: 'yi/sonnet', model: 'sonnet' },
+          {
+            name: 'yi/deepseek-reasoner',
+            model: 'deepseek-reasoner',
+            context_length: 512000,
+            reasoning_capabilities: { responses: { supported: ['low', 'medium', 'high'] } },
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    activeThread = 'yi-thread-101';
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread_id: activeThread, cwd: msg.params?.cwd, model: msg.params?.modelRef || 'yi/deepseek-reasoner', permission_mode: 'normal' } });
+    return;
+  }
+  if (msg.method === 'thread/resume') {
+    activeThread = msg.params?.threadId || 'yi-thread-101';
+    // Simulate yi-agent history replay during thread/resume (including a stale crashed turn)
+    send({
+      jsonrpc: '2.0',
+      method: 'item/started',
+      params: { thread_id: activeThread, item: { type: 'agentMessage', id: 'old-msg', text: 'STALE_REPLAY' } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'thread/tokenUsage/updated',
+      params: { thread_id: activeThread, input_tokens: 9999, output_tokens: 9999 },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { thread_id: activeThread, turn_id: 'crashed', status: 'failed', error: 'prior crash' },
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread_id: activeThread, permission_mode: 'normal' } });
+    return;
+  }
+  if (msg.method === 'thread/setModel' || msg.method === 'thread/setPermissionMode' || msg.method === 'thread/setReasoningEffort') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.method === 'turn/interject') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn_id: 'turn-1', interjection_id: 'int-1' } });
+    send({ jsonrpc: '2.0', method: 'item/delta', params: { thread_id: activeThread, item_id: 'msg-1', delta: ' [steered]' } });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    const turnId = activeThread === 'yi-thread-resume' ? 'turn-2' : 'turn-1';
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { thread_id: activeThread, turn_id: turnId } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn_id: turnId } });
+    const promptText = (msg.params?.input || []).filter(b => b.type === 'text').map(b => b.text).join('\\n');
+    const scenario = promptText.includes('PLAN_TEST')
+      ? 'plan'
+      : promptText.includes('STEER_TEST')
+        ? 'steer'
+        : promptText.includes('RESUME_TEST')
+          ? 'resume'
+          : 'normal';
+
+    (async () => {
+      if (scenario === 'resume') {
+        send({ jsonrpc: '2.0', method: 'thread/notice', params: { thread_id: activeThread, text: 'Resumed notice' } });
+        // Emit a stray stale turn/completed with wrong turn_id — must be ignored
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { thread_id: activeThread, turn_id: 'old-turn', status: 'failed', error: 'stale' } });
+        send({ jsonrpc: '2.0', method: 'item/started', params: { thread_id: activeThread, item: { type: 'agentMessage', id: 'msg-2', text: '' } } });
+        send({ jsonrpc: '2.0', method: 'item/delta', params: { thread_id: activeThread, item_id: 'msg-2', delta: 'Resumed reply' } });
+        send({ jsonrpc: '2.0', method: 'item/completed', params: { thread_id: activeThread, item: { type: 'agentMessage', id: 'msg-2', text: 'Resumed reply' } } });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { thread_id: activeThread, turn_id: turnId, status: 'completed' } });
+        return;
+      }
+      send({ jsonrpc: '2.0', method: 'thread/reasoningDelta', params: { thread_id: activeThread, text: 'Checking repo...', kind: 'Summary' } });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          thread_id: activeThread,
+          item: { type: 'toolCall', id: 'tc-1', call_id: 'call-1', name: 'bash', input: { command: 'echo hello' }, status: 'running' },
+        },
+      });
+      const approvalDecision = await new Promise((resolve) => {
+        waitingApprovalResolve = resolve;
+        send({
+          jsonrpc: '2.0',
+          id: 'perm-1',
+          method: 'item/toolCall/requestApproval',
+          params: { thread_id: activeThread, turn_id: 'turn-1', request_id: 1, tool_name: 'bash', tool_input: { command: 'echo hello' }, prefix_suggestion: 'echo', kind: 'Normal' },
+        });
+      });
+      const allowed = approvalDecision?.decision === 'allow_once';
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          thread_id: activeThread,
+          item: {
+            type: 'toolCall',
+            id: 'tc-1',
+            call_id: 'call-1',
+            name: 'bash',
+            input: { command: 'echo hello' },
+            status: allowed ? 'completed' : 'failed',
+            result: allowed ? 'hello' : 'denied',
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: { thread_id: activeThread, item: { type: 'agentMessage', id: 'msg-1', text: '' } },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/delta',
+        params: { thread_id: activeThread, item_id: 'msg-1', delta: allowed ? 'Approved output' : 'Denied in ' + scenario },
+      });
+      if (scenario === 'steer') {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: { thread_id: activeThread, item: { type: 'agentMessage', id: 'msg-1', text: allowed ? 'Approved output' : 'Denied' } },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'thread/tokenUsage/updated',
+        params: { thread_id: activeThread, model: 'yi/deepseek-reasoner', input_tokens: 42, output_tokens: 18, cache_creation_input_tokens: 0, cache_read_input_tokens: 5 },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: { thread_id: activeThread, turn_id: turnId, status: 'completed' },
+      });
+    })();
+  }
+});
+`;
+  writeFileSync(scriptPath, script, 'utf8');
+  chmodSync(scriptPath, 0o755);
+  return { scriptPath, logPath };
+}
+
+test('dsh-external-agent-yi has zero @deepseek-ai/* and zero external package imports across all source files', () => {
+  for (const rel of ['src/index.mjs', 'src/driver.mjs']) {
+    const src = readFileSync(join(pkgRoot, rel), 'utf8');
+    assert.doesNotMatch(
+      src,
+      /\b(?:import|from|require)\b[^\n]*@deepseek-ai\//,
+      `Third-party driver file ${rel} must not import @deepseek-ai/*`,
+    );
+    assert.doesNotMatch(
+      src,
+      /\bfrom\s+['"](?!node:|\.)/,
+      `Third-party driver file ${rel} must not hard-import external npm packages`,
+    );
+  }
+  assert.ok(YI_AGENT_ICON_SVG.startsWith('<svg') && YI_AGENT_ICON_SVG.endsWith('</svg>'));
+  assert.ok(YI_AGENT_ICON_URL?.startsWith('data:image/png;base64,'));
+});
+
+test('buildYiSpawnArgs and buildYiInputBlocks map permissions, planMode, systemPromptAppend, and images cleanly', () => {
+  assert.deepEqual(
+    buildYiSpawnArgs({ cwd: '/tmp/w', permission: 'readOnly', planMode: false, systemPromptAppend: '<dsh-host-environment>x</dsh-host-environment>' }),
+    ['--sandbox', 'read-only', '--workdir', '/tmp/w', '--system-prompt', '<dsh-host-environment>x</dsh-host-environment>', 'app-server'],
+  );
+  assert.deepEqual(
+    buildYiSpawnArgs({ cwd: '/tmp/w', permission: 'default', planMode: false }),
+    ['--sandbox', 'workspace-write', '--workdir', '/tmp/w', 'app-server'],
+  );
+  assert.deepEqual(
+    buildYiSpawnArgs({ cwd: '/tmp/w', permission: 'full', planMode: false }),
+    ['--sandbox', 'danger-full-access', '--workdir', '/tmp/w', '--yolo', 'app-server'],
+  );
+  const planArgs = buildYiSpawnArgs({ cwd: '/tmp/w', permission: 'full', planMode: true, systemPromptAppend: 'HOST' });
+  assert.equal(planArgs[1], 'read-only');
+  assert.ok(!planArgs.includes('--yolo'));
+  const spIdx = planArgs.indexOf('--system-prompt');
+  assert.ok(spIdx >= 0 && planArgs[spIdx + 1].includes('HOST') && planArgs[spIdx + 1].includes('Plan mode is active'));
+
+  const blocks = buildYiInputBlocks('Look at this', [
+    { path: '/tmp/obj123', mediaType: 'image/png', name: 'shot.png' },
+    { path: '/tmp/spec.pdf', mediaType: 'application/pdf', name: 'spec.pdf' },
+  ]);
+  assert.equal(blocks[0].type, 'text');
+  assert.ok(blocks[0].text.includes('[Attachment: spec.pdf at /tmp/spec.pdf]'));
+  assert.ok(blocks[0].text.includes('Look at this'));
+  assert.deepEqual(blocks[1], { type: 'image', path: '/tmp/obj123' });
+});
+
+test('driver discovers models, streams events, bridges approvals, enforces planMode, and steers via turn/interject', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-test-'));
+  try {
+    const { scriptPath, logPath } = createFakeYiAppServer(tmp);
+    const modelsFile = join(tmp, 'models.json');
+    writeFileSync(
+      modelsFile,
+      JSON.stringify({
+        default_model: 'local/alpha',
+        models: [
+          { name: 'local/beta', model: 'beta', context_length: 128000 },
+          { name: 'yi/sonnet', model: 'sonnet', context_length: 256000 },
+          { name: 'local/alpha', model: 'alpha', context_length: 300000, reasoning_capabilities: { chat: { supported: ['low', 'high'] } } },
+        ],
+      }),
+    );
+
+    const warm = readYiModelsCatalog(modelsFile);
+    assert.equal(warm[0].id, 'local/alpha');
+    assert.deepEqual(warm[0].reasoningEfforts, ['low', 'high']);
+    assert.equal(warm[0].contextWindow, 300000);
+    const betaWarm = warm.find((m) => m.id === 'local/beta');
+    assert.equal(betaWarm.reasoningEfforts, undefined, 'Unprobed model must omit reasoningEfforts so registry applies defaults');
+
+    const driver = createYiAgentDriver({ binaryPath: scriptPath, modelsPath: modelsFile, runtimeKit });
+    assert.equal(driver.contractVersion, 1);
+    assert.equal(driver.getBinaryPath(), scriptPath);
+    assert.equal(driver.capabilities.mcpServers, false);
+    assert.equal(driver.capabilities.systemPromptAppend, true);
+    assert.ok(driver.ui.iconUrl?.startsWith('data:image/png;base64,'));
+
+    // Live discovery probe
+    const discovered = await new Promise((resolve) => {
+      driver.discoverModels({ onUpdate: (models) => resolve(models) });
+    });
+    assert.equal(discovered[0].id, 'yi/deepseek-reasoner');
+    assert.deepEqual(discovered[0].reasoningEfforts, ['low', 'medium', 'high']);
+    const discoveredSonnet = discovered.find((m) => m.id === 'yi/sonnet');
+    assert.equal(discoveredSonnet.contextWindow, 256000, 'model/list without context_length should merge contextWindow from models.json');
+    assert.equal(discoveredSonnet.reasoningEfforts, undefined);
+
+    // Normal turn with approval bridging + live steer
+    const events = [];
+    const approvalRequests = [];
+    let resolveBound;
+    const boundPromise = new Promise((r) => { resolveBound = r; });
+    const turn = driver.startTurn(
+      {
+        cwd: tmp,
+        model: 'yi/deepseek-reasoner',
+        reasoningEffort: 'high',
+        permission: 'default',
+        planMode: false,
+        systemPromptAppend: '<dsh-host-environment>test</dsh-host-environment>',
+        prompt: 'STEER_TEST please run',
+        attachments: [{ path: '/tmp/a.png', mediaType: 'image/png', name: 'a.png' }],
+      },
+      {
+        emit(ev) {
+          events.push(ev);
+          if (ev.type === 'session_bound') resolveBound();
+        },
+        async request(req) {
+          approvalRequests.push(req);
+          return { kind: 'approval', allow: true };
+        },
+      },
+    );
+
+    // Wait until session_bound (meaning turn/start is active), then send live steer
+    await boundPromise;
+    const attachmentSteer = await turn.steer('with image', [{ path: '/tmp/b.png', mediaType: 'image/png' }]);
+    assert.equal(attachmentSteer, false, 'turn/interject with attachments must return false to fall back to inbox');
+    const emptySteer = await turn.steer('   ');
+    assert.equal(emptySteer, false, 'Empty steer must return false');
+    const steered = await turn.steer('Also check logs');
+    await turn.done;
+
+    assert.equal(steered, true);
+    assert.equal(approvalRequests.length, 1);
+    assert.equal(approvalRequests[0].toolName, 'bash');
+    assert.equal(approvalRequests[0].detail, 'echo hello');
+    assert.ok(events.some((e) => e.type === 'session_bound' && e.sessionId === 'yi-thread-101'));
+    assert.ok(events.some((e) => e.type === 'reasoning_delta' && e.text.includes('Checking repo')));
+    assert.ok(events.some((e) => e.type === 'activity' && e.activity.activityStatus === 'completed' && e.activity.detail === 'hello'));
+    const combinedText = events.filter((e) => e.type === 'text_delta').map((e) => e.text).join('');
+    assert.ok(combinedText.includes('Approved output'));
+    assert.ok(combinedText.includes('[steered]'));
+    assert.ok(events.some((e) => e.type === 'usage' && e.usage.inputTokens === 42 && e.usage.outputTokens === 18));
+
+    // Plan mode automatically denies mutating `bash` without prompting user approval
+    const planApprovals = [];
+    const planEvents = [];
+    const planTurn = driver.startTurn(
+      {
+        cwd: tmp,
+        model: 'yi/deepseek-reasoner',
+        permission: 'full',
+        planMode: true,
+        prompt: 'PLAN_TEST make a plan',
+      },
+      {
+        emit(ev) { planEvents.push(ev); },
+        async request(req) { planApprovals.push(req); return { kind: 'approval', allow: true }; },
+      },
+    );
+    await planTurn.done;
+    assert.equal(planApprovals.length, 0, 'Plan mode must auto-deny bash without prompting user');
+    assert.ok(planEvents.some((e) => e.type === 'activity' && e.activity.isError === true));
+
+    // Verify log captured exact spawn args and RPC sequence
+    const logLines = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(logLines.some((l) => l.event === 'rx' && l.msg?.method === 'turn/interject'));
+
+    // Resumed turn must ignore thread/resume replay notifications (including stale crashed turn/completed)
+    // and emit notice using `{ type: 'notice', text }`
+    const resumeEvents = [];
+    const resumeTurn = driver.startTurn(
+      {
+        cwd: tmp,
+        model: 'yi/deepseek-reasoner',
+        permission: 'default',
+        planMode: false,
+        externalSessionId: 'yi-thread-resume',
+        prompt: 'RESUME_TEST continue',
+      },
+      {
+        emit(ev) { resumeEvents.push(ev); },
+        async request() { return { kind: 'approval', allow: true }; },
+      },
+    );
+    await resumeTurn.done;
+    assert.ok(!resumeEvents.some((e) => e.type === 'text_delta' && e.text.includes('STALE_REPLAY')));
+    assert.ok(!resumeEvents.some((e) => e.type === 'usage' && e.usage.inputTokens === 9999));
+    assert.ok(resumeEvents.some((e) => e.type === 'text_delta' && e.text === 'Resumed reply'));
+    assert.ok(resumeEvents.some((e) => e.type === 'notice' && e.text === 'Resumed notice'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('extractEffortList matches yi-agent effective_channel and error/unknown vs explicit-empty semantics', () => {
+  assert.equal(extractEffortList({ provider: 'openai' }), undefined);
+  assert.equal(
+    extractEffortList({
+      provider: 'openai',
+      reasoning_capabilities: { responses: { supported: [], error: 'HTTP 401' } },
+    }),
+    undefined,
+  );
+  assert.deepEqual(
+    extractEffortList({
+      provider: 'openai',
+      reasoning_capabilities: { responses: { supported: [], error: null } },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    extractEffortList({
+      provider: 'openai',
+      reasoning_capabilities: {
+        chat: { supported: ['low'], error: null },
+        responses: { supported: ['high'], error: null },
+      },
+    }),
+    ['high'],
+  );
+  assert.deepEqual(
+    extractEffortList({
+      provider: 'openai',
+      api_style: 'chat',
+      reasoning_capabilities: {
+        chat: { supported: ['low'], error: null },
+        responses: { supported: ['high'], error: null },
+      },
+    }),
+    ['low'],
+  );
+  assert.deepEqual(
+    extractEffortList({
+      provider: 'openai',
+      reasoning_capabilities: {
+        chat: { supported: ['low'], error: null },
+        responses: { supported: [], error: 'timeout' },
+      },
+    }),
+    ['low'],
+  );
+  assert.equal(
+    extractEffortList({
+      provider: 'anthropic',
+      reasoning_capabilities: {
+        responses: { supported: ['high'], error: null },
+      },
+    }),
+    undefined,
+  );
+  assert.deepEqual(
+    extractEffortList({
+      provider: 'anthropic',
+      reasoning_capabilities: {
+        anthropic: { supported: ['medium', 'max'], error: null },
+      },
+    }),
+    ['medium', 'max'],
+  );
+});
