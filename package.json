@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-agent-yi",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0",
   "type": "module",
   "description": "Standalone third-party DeepSeek Harness external coding agent driver for yi-agent (yi-agent app-server)",
   "license": "MIT",
@@ -48,7 +48,7 @@
     }
   },
   "peerDependencies": {
-    "dsh-hybrid-agent-loop": ">=0.1.0-alpha.1"
+    "dsh-hybrid-agent-loop": ">=0.1.0"
   },
   "engines": {
     "node": ">=22",
