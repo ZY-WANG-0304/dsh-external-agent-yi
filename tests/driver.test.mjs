@@ -249,6 +249,21 @@ test('buildYiSpawnArgs and buildYiInputBlocks map permissions, planMode, systemP
   assert.deepEqual(blocks[1], { type: 'image', path: '/tmp/obj123' });
 });
 
+test('initialModels does not advertise models from the Magpie overlay', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-overlay-'));
+  try {
+    const modelsPath = join(tmp, 'models.json');
+    writeFileSync(modelsPath, JSON.stringify({ default_model: 'magpie/alpha' }));
+    writeFileSync(join(tmp, 'magpie.models.json'), JSON.stringify({
+      models: [{ name: 'magpie/alpha' }],
+    }));
+    const driver = createYiAgentDriver({ modelsPath });
+    assert.deepEqual(driver.initialModels, []);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('driver discovers models, streams events, bridges approvals, enforces planMode, and steers via turn/interject', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-test-'));
   try {
@@ -281,9 +296,20 @@ test('driver discovers models, streams events, bridges approvals, enforces planM
     assert.ok(driver.ui.iconUrl?.startsWith('data:image/png;base64,'));
 
     // Live discovery probe
+    let doneCount = 0;
     const discovered = await new Promise((resolve) => {
-      driver.discoverModels({ onUpdate: (models) => resolve(models) });
+      let result;
+      driver.discoverModels({
+        onUpdate: (models) => {
+          result = models;
+        },
+        onDone: () => {
+          doneCount += 1;
+          resolve(result);
+        },
+      });
     });
+    assert.equal(doneCount, 1);
     assert.equal(discovered[0].id, 'yi/deepseek-reasoner');
     assert.deepEqual(discovered[0].reasoningEfforts, ['low', 'medium', 'high']);
     const discoveredSonnet = discovered.find((m) => m.id === 'yi/sonnet');
@@ -455,4 +481,57 @@ test('extractEffortList matches yi-agent effective_channel and error/unknown vs 
     }),
     ['medium', 'max'],
   );
+});
+
+test('discoverModels invokes onDone even when binary is missing or model/list returns empty', async () => {
+  const missingDriver = createYiAgentDriver({ binaryPath: '/nonexistent/yi-agent-bin', runtimeKit });
+  let missingDone = 0;
+  missingDriver.discoverModels({
+    onUpdate: () => {
+      assert.fail('onUpdate should not fire when binary is missing');
+    },
+    onDone: () => {
+      missingDone += 1;
+    },
+  });
+  assert.equal(missingDone, 1);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-empty-'));
+  try {
+    const emptyScript = join(tmp, 'empty-yi-agent.mjs');
+    writeFileSync(
+      emptyScript,
+      `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'model/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { models: [] } }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const emptyDriver = createYiAgentDriver({ binaryPath: emptyScript, runtimeKit });
+    let updateCount = 0;
+    let emptyDone = 0;
+    await new Promise((resolve) => {
+      emptyDriver.discoverModels({
+        onUpdate: () => {
+          updateCount += 1;
+        },
+        onDone: () => {
+          emptyDone += 1;
+          resolve();
+        },
+      });
+    });
+    assert.equal(updateCount, 0);
+    assert.equal(emptyDone, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
