@@ -249,21 +249,6 @@ test('buildYiSpawnArgs and buildYiInputBlocks map permissions, planMode, systemP
   assert.deepEqual(blocks[1], { type: 'image', path: '/tmp/obj123' });
 });
 
-test('initialModels does not advertise models from the Magpie overlay', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-overlay-'));
-  try {
-    const modelsPath = join(tmp, 'models.json');
-    writeFileSync(modelsPath, JSON.stringify({ default_model: 'magpie/alpha' }));
-    writeFileSync(join(tmp, 'magpie.models.json'), JSON.stringify({
-      models: [{ name: 'magpie/alpha' }],
-    }));
-    const driver = createYiAgentDriver({ modelsPath });
-    assert.deepEqual(driver.initialModels, []);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test('driver discovers models, streams events, bridges approvals, enforces planMode, and steers via turn/interject', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-test-'));
   try {
@@ -483,7 +468,7 @@ test('extractEffortList matches yi-agent effective_channel and error/unknown vs 
   );
 });
 
-test('discoverModels invokes onDone even when binary is missing or model/list returns empty', async () => {
+test('discoverModels invokes onDone when the binary is missing', () => {
   const missingDriver = createYiAgentDriver({ binaryPath: '/nonexistent/yi-agent-bin', runtimeKit });
   let missingDone = 0;
   missingDriver.discoverModels({
@@ -495,9 +480,16 @@ test('discoverModels invokes onDone even when binary is missing or model/list re
     },
   });
   assert.equal(missingDone, 1);
+});
 
+test('an empty model/list completes discovery without advertising the Magpie overlay', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'yi-driver-empty-'));
   try {
+    const modelsPath = join(tmp, 'models.json');
+    writeFileSync(modelsPath, JSON.stringify({ default_model: 'magpie/alpha' }));
+    writeFileSync(join(tmp, 'magpie.models.json'), JSON.stringify({
+      models: [{ name: 'magpie/alpha' }],
+    }));
     const emptyScript = join(tmp, 'empty-yi-agent.mjs');
     writeFileSync(
       emptyScript,
@@ -515,7 +507,8 @@ rl.on('line', (line) => {
 `,
       { mode: 0o755 },
     );
-    const emptyDriver = createYiAgentDriver({ binaryPath: emptyScript, runtimeKit });
+    const emptyDriver = createYiAgentDriver({ binaryPath: emptyScript, modelsPath, runtimeKit });
+    assert.deepEqual(emptyDriver.initialModels, []);
     let updateCount = 0;
     let emptyDone = 0;
     await new Promise((resolve) => {
