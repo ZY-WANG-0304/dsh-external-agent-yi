@@ -199,18 +199,28 @@ export function readYiModelsCatalog(modelsPath) {
  * Probe `yi-agent app-server` over stdio for the live model catalog via `model/list`.
  * @param {() => string | undefined} resolveBinary
  * @param {(models: any[]) => void} onUpdate
+ * @param {(() => void) | undefined} onDone
  */
-function probeYiModels(resolveBinary, onUpdate, runtimeKit, modelsPath) {
+function probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, modelsPath) {
   const getSearchPaths = runtimeKit?.searchPaths || fallbackSearchPaths;
   const killProcess = runtimeKit?.stopProcess || fallbackStopProcess;
   const binary = resolveBinary();
-  if (!binary) return () => {};
+  if (!binary) {
+    onDone?.();
+    return () => {};
+  }
   const child = spawn(binary, ['app-server'], {
     detached: process.platform !== 'win32',
     windowsHide: true,
     env: { ...process.env, PATH: getSearchPaths().join(delimiter) },
   });
   const lines = createInterface({ input: child.stdout });
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    onDone?.();
+  };
   const stop = () => {
     clearTimeout(timer);
     lines.close();
@@ -226,12 +236,16 @@ function probeYiModels(resolveBinary, onUpdate, runtimeKit, modelsPath) {
       } catch {}
     }
   };
-  child.on('error', stop);
+  child.on('error', () => {
+    stop();
+    finish();
+  });
   child.stdin.on('error', stop);
   child.stderr.resume();
   child.once('close', () => {
     clearTimeout(timer);
     lines.close();
+    finish();
   });
 
   lines.on('line', (line) => {
@@ -411,7 +425,8 @@ export function createYiAgentDriver(options = {}) {
     initialModels: readYiModelsCatalog(options.modelsPath),
     getBinaryPath: resolveBinary,
     isAvailable: () => Boolean(resolveBinary()),
-    discoverModels: ({ onUpdate }) => probeYiModels(resolveBinary, onUpdate, runtimeKit, options.modelsPath),
+    discoverModels: ({ onUpdate, onDone }) =>
+      probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, options.modelsPath),
     startTurn(input, sink) {
       const binary = resolveBinary();
       if (!binary) {
