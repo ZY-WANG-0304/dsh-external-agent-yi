@@ -5,6 +5,7 @@
  * registers its `ExternalAgentDriver` v1 via `ctx.externalAgents.registerDriver(...)`.
  */
 
+import { createYiSessionImporter } from './session-importer.mjs';
 import { createYiAgentDriver, YI_AGENT_ICON_SVG, YI_AGENT_ICON_URL } from './driver.mjs';
 
 export {
@@ -34,4 +35,7 @@ export function apply(ctx, config = {}) {
     discoverOnStart: config.discoverOnStart !== false,
     exposeUnavailable: Boolean(config.exposeUnavailable),
   });
+  ctx.externalAgents.registerSessionImporter?.(
+    createYiSessionImporter(driver, ctx.externalAgents.runtimeKit),
+  );
 }
