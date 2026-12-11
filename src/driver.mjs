@@ -407,7 +407,6 @@ export function createYiAgentDriver(options = {}) {
     ui: {
       shortLabel: 'Yi Agent',
       ...(YI_AGENT_ICON_URL ? { iconUrl: YI_AGENT_ICON_URL } : { iconSvg: YI_AGENT_ICON_SVG }),
-      order: 40,
     },
     capabilities: {
       resume: true,
