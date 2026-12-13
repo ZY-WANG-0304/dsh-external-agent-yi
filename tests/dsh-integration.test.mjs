@@ -208,6 +208,8 @@ test('third-party dsh-external-agent-yi integrates cleanly with DSH 0.2.2-rc.3 r
   mkdirSync(sessionsDir, { recursive: true });
 
   const { scriptPath, logPath } = createFakeYiBinary(root);
+  const previousConfigPath = process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+  process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = join(root, 'external-agents.json');
   const { ctx, connectionRoutes } = await bootDshRuntime(workspaceDir, sessionsDir);
 
   const driverEvents = [];
@@ -266,6 +268,21 @@ test('third-party dsh-external-agent-yi integrates cleanly with DSH 0.2.2-rc.3 r
     assert.equal(httpYi.capabilities.mcpServers, false);
     assert.ok(httpYi.iconUrl?.startsWith('data:image/png;base64,'));
 
+    // 1b. v0.2.0 Settings page path editing: the registry only exposes it for
+    // drivers that implement `setBinaryPath`; a missing hook used to reject the
+    // save with "does not support binaryPath override".
+    assert.equal(httpYi.supportsBinaryPathOverride, true);
+    const alternateBinary = join(root, 'fake-yi-alt.mjs');
+    writeFileSync(alternateBinary, readFileSync(scriptPath));
+    chmodSync(alternateBinary, 0o755);
+    ctx.externalAgents.updateDriverConfig('yi-agent', { binaryPath: alternateBinary });
+    const overridden = ctx.externalAgents.listDrivers().find((d) => d.id === 'yi-agent');
+    assert.equal(overridden.configuredBinaryPath, alternateBinary);
+    assert.equal(overridden.binaryPath, alternateBinary);
+    ctx.externalAgents.updateDriverConfig('yi-agent', { binaryPath: '' });
+    const reset = ctx.externalAgents.listDrivers().find((d) => d.id === 'yi-agent');
+    assert.equal(reset.binaryPath, scriptPath, 'clearing the override falls back to the configured path');
+
     // 2. Verify native ctx.llm catalog & reasoning efforts
     const providers = ctx.llm.listProviders();
     assert.ok(providers.some((p) => p.id === 'local-yi-agent'));
@@ -283,7 +300,7 @@ test('third-party dsh-external-agent-yi integrates cleanly with DSH 0.2.2-rc.3 r
     const resolvedSonnet = await ctx.llm.resolveModelInfo('local-yi-agent', 'yi/sonnet');
     assert.deepEqual(
       resolvedSonnet.reasoning?.efforts?.map((e) => e.id),
-      ['low', 'medium', 'high', 'xhigh', 'max'],
+      ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       'Model without probed reasoning_capabilities should fall back to defaultReasoningEfforts',
     );
 
@@ -352,6 +369,8 @@ test('third-party dsh-external-agent-yi integrates cleanly with DSH 0.2.2-rc.3 r
     assert.ok(driverEvents.some((e) => e.action === 'unregistered' && e.driverId === 'yi-agent'));
   } finally {
     await ctx.fiber.dispose();
+    if (previousConfigPath === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+    else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = previousConfigPath;
     rmSync(root, { recursive: true, force: true });
   }
 });

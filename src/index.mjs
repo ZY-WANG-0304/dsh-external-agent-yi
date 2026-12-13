@@ -34,6 +34,9 @@ export function apply(ctx, config = {}) {
   ctx.externalAgents.registerDriver(driver, {
     discoverOnStart: config.discoverOnStart !== false,
     exposeUnavailable: Boolean(config.exposeUnavailable),
+    // Forwarded so Settings -> External Agents can show (and reset to) the
+    // configured path; without it the registry treats the driver as having none.
+    binaryPath: config.binaryPath || '',
   });
   ctx.externalAgents.registerSessionImporter?.(
     createYiSessionImporter(driver, ctx.externalAgents.runtimeKit),

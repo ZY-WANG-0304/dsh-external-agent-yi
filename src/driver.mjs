@@ -21,7 +21,18 @@ import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// `yi-agent` 的七档推理强度（`REASONING_TIERS`，无 caps 的模型回落到这份顺序）。
+const DEFAULT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+// 本次适配验收过的 yi-agent 版本；低于它只提示一次，不阻塞（协议面未变）。
+const TESTED_YI_VERSION = '0.1.21';
+const MIN_YI_VERSION = [0, 1, 20];
+// yi-agent broadcasts `turn/completed` *before* it appends the turn to its store
+// (`server/turn/persist.rs`: "广播发生在落盘之前"). The host tears the app-server
+// down as soon as `done` settles, so resolving instantly could SIGTERM the process
+// mid-append and drop the final assistant message from the persisted conversation
+// (which later `thread/resume` and session import would then miss). A short settle
+// window keeps the write durable; measured window is single-digit ms.
+const TURN_SETTLE_GRACE_MS = 120;
 const YI_PLAN_DIRECTIVE =
   'Plan mode is active. Inspect the workspace and produce a clear, actionable implementation plan without modifying files or executing mutating commands. Wait for the user to disable Plan mode before making changes.';
 
@@ -175,13 +186,24 @@ function normalizeCatalogEntry(entry) {
 }
 
 /**
- * Synchronously read `~/.yi-agent/models.json` so models appear immediately on startup
+ * Resolve the yi-agent instance root the same way the CLI does:
+ * `YI_AGENT_HOME` (normalized to end in `.yi-agent`) wins over `$HOME/.yi-agent`.
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function resolveYiHome(env = process.env) {
+  const raw = typeof env.YI_AGENT_HOME === 'string' ? env.YI_AGENT_HOME.trim() : '';
+  if (!raw) return join(homedir(), '.yi-agent');
+  return raw.endsWith('.yi-agent') ? raw : join(raw, '.yi-agent');
+}
+
+/**
+ * Synchronously read `<instance home>/models.json` so models appear immediately on startup
  * before `yi-agent app-server`'s live `model/list` probe finishes.
  * @param {string} [modelsPath]
  */
 export function readYiModelsCatalog(modelsPath) {
   try {
-    const filePath = modelsPath || join(homedir(), '.yi-agent', 'models.json');
+    const filePath = modelsPath || join(resolveYiHome(), 'models.json');
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
     if (!Array.isArray(parsed?.models)) return [];
     const defaultModel = typeof parsed.default_model === 'string' ? parsed.default_model.trim() : '';
@@ -200,8 +222,9 @@ export function readYiModelsCatalog(modelsPath) {
  * @param {() => string | undefined} resolveBinary
  * @param {(models: any[]) => void} onUpdate
  * @param {(() => void) | undefined} onDone
+ * @param {((version: string) => void) | undefined} [onServerVersion]
  */
-function probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, modelsPath) {
+function probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, modelsPath, onServerVersion) {
   const getSearchPaths = runtimeKit?.searchPaths || fallbackSearchPaths;
   const killProcess = runtimeKit?.stopProcess || fallbackStopProcess;
   const binary = resolveBinary();
@@ -257,6 +280,8 @@ function probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, modelsPath) 
       return;
     }
     if (msg.id === 1 && msg.result) {
+      const version = msg.result?.serverInfo?.version;
+      if (typeof version === 'string' && version.trim()) onServerVersion?.(version.trim());
       writeLine({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} });
       return;
     }
@@ -387,6 +412,41 @@ export function buildYiSpawnArgs(input) {
   return args;
 }
 
+function parseYiVersion(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(value || '').trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function isOlderYiVersion(value, minimum) {
+  const parsed = parseYiVersion(value);
+  if (!parsed) return false;
+  for (let index = 0; index < minimum.length; index += 1) {
+    if (parsed[index] !== minimum[index]) return parsed[index] < minimum[index];
+  }
+  return false;
+}
+
+/**
+ * Turn a spawn/RPC failure into something a user can act on, without swallowing
+ * aborts (the host must still see AbortError for a stopped turn).
+ * @param {unknown} error
+ */
+export function describeYiLaunchError(error) {
+  if (error && typeof error === 'object' && error.name === 'AbortError') return error;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const settingsHint = 'set the binary path in Settings -> External Agents';
+  if (/unexpected argument|unrecognized subcommand|unknown command|unexpected subcommand|app-server/i.test(message)) {
+    return new Error(
+      `${message} (yi-agent app-server is unavailable; upgrade yi-agent to >= ${TESTED_YI_VERSION} or ${settingsHint})`,
+    );
+  }
+  if (/ENOENT|not found|not installed|no such file/i.test(message)) {
+    return new Error(`${message} (yi-agent is not installed or not on PATH; ${settingsHint})`);
+  }
+  return error instanceof Error ? error : new Error(message);
+}
+
 /**
  * Create the standalone third-party `ExternalAgentDriver` v1 for `yi-agent`.
  *
@@ -395,7 +455,13 @@ export function buildYiSpawnArgs(input) {
 export function createYiAgentDriver(options = {}) {
   const runtimeKit = options.runtimeKit;
   const findBinary = runtimeKit?.findBinaryExecutable || fallbackFindBinaryExecutable;
-  const resolveBinary = () => findBinary('yi-agent', options.binaryPath);
+  // Mutable so `setBinaryPath` can repoint the driver from Settings -> External Agents
+  // without re-registering the plugin (v0.2.0 driver contract).
+  let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
+  const resolveBinary = () => findBinary('yi-agent', configuredBinaryPath || undefined);
+  // Reported by `initialize`; used for Settings text and a one-shot upgrade notice.
+  let serverVersion = '';
+  let versionNoticeSent = false;
 
   return {
     contractVersion: 1,
@@ -424,12 +490,23 @@ export function createYiAgentDriver(options = {}) {
     initialModels: readYiModelsCatalog(options.modelsPath),
     getBinaryPath: resolveBinary,
     isAvailable: () => Boolean(resolveBinary()),
+    setBinaryPath(nextPath) {
+      configuredBinaryPath = typeof nextPath === 'string' ? nextPath.trim() : '';
+    },
+    describeModel({ available }) {
+      if (!available) return 'Local CLI (yi-agent — not installed or not on PATH)';
+      return serverVersion
+        ? `Local CLI (yi-agent ${serverVersion})`
+        : `Local CLI (${resolveBinary() || 'yi-agent'})`;
+    },
     discoverModels: ({ onUpdate, onDone }) =>
-      probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, options.modelsPath),
+      probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, options.modelsPath, (version) => {
+        serverVersion = version;
+      }),
     startTurn(input, sink) {
       const binary = resolveBinary();
       if (!binary) {
-        const done = Promise.reject(new Error('yi-agent CLI is not installed or not on PATH.'));
+        const done = Promise.reject(new Error('yi-agent CLI is not installed or not on PATH (set the binary path in Settings -> External Agents).'));
         done.catch(() => {});
         return { done };
       }
@@ -657,21 +734,36 @@ export function createYiAgentDriver(options = {}) {
             turnActive = false;
             activeTurnId = '';
             const status = String(msg.params?.status || '').toLowerCase();
+            const settle = (finish) => {
+              const timer = setTimeout(finish, TURN_SETTLE_GRACE_MS);
+              timer.unref?.();
+            };
             if (status === 'failed' || status === 'error') {
-              helpers.fail(new Error(msg.params?.error || 'Yi Agent turn failed'));
+              settle(() => helpers.fail(new Error(msg.params?.error || 'Yi Agent turn failed')));
             } else if (status === 'interrupted' || status === 'cancelled') {
-              helpers.fail(new DOMException(msg.params?.error || 'Yi Agent turn interrupted', 'AbortError'));
+              settle(() => helpers.fail(new DOMException(msg.params?.error || 'Yi Agent turn interrupted', 'AbortError')));
             } else {
-              helpers.complete();
+              settle(() => helpers.complete());
             }
           }
         },
       });
 
       const boot = async () => {
-        await handle.rpc('initialize', {
+        const initResult = await handle.rpc('initialize', {
           clientInfo: { name: 'dsh-external-agent-yi', version: '0.1.0' },
         });
+        const reportedVersion = initResult?.serverInfo?.version;
+        if (typeof reportedVersion === 'string' && reportedVersion.trim()) {
+          serverVersion = reportedVersion.trim();
+          if (!versionNoticeSent && isOlderYiVersion(serverVersion, MIN_YI_VERSION)) {
+            versionNoticeSent = true;
+            sink.emit({
+              type: 'notice',
+              text: `Yi Agent ${serverVersion} is older than the tested ${TESTED_YI_VERSION}; upgrade yi-agent if a feature is missing.`,
+            });
+          }
+        }
 
         let resumed = false;
         if (input.externalSessionId) {
@@ -731,7 +823,7 @@ export function createYiAgentDriver(options = {}) {
         }
       };
 
-      boot().catch((error) => handle.fail(error));
+      boot().catch((error) => handle.fail(describeYiLaunchError(error)));
 
       return {
         done: handle.done,
