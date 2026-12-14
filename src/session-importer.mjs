@@ -22,21 +22,45 @@ export function createYiSessionImporter(driver, runtimeKit) {
     if (!binary) {
       throw new Error('Yi Agent CLI is unavailable (set the binary path in Settings -> External Agents).');
     }
-    const server = runtimeKit.spawnJsonLineProcess({
-      binary,
-      args: ['app-server'],
-      cwd,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-      onMessage() {},
-    });
-    server.done.catch(() => {});
+    // Keep the import budget separate from the caller's signal: the host treats an
+    // aborted scan as "dialog closed", so a hung app-server must not look like one.
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = () => controller.abort();
+    if (signal?.aborted) throw new DOMException('Yi Agent request cancelled', 'AbortError');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    timer.unref?.();
     try {
-      await server.rpc('initialize', {
-        clientInfo: { name: 'dsh-external-session-import', version: '1' },
+      const server = runtimeKit.spawnJsonLineProcess({
+        binary,
+        args: ['app-server'],
+        cwd,
+        signal: controller.signal,
+        onMessage() {},
       });
-      return await action(server.rpc);
+      server.done.catch(() => {});
+      try {
+        await server.rpc('initialize', {
+          clientInfo: { name: 'dsh-external-session-import', version: '1' },
+        });
+        return await action(server.rpc);
+      } finally {
+        server.stop();
+      }
+    } catch (error) {
+      if (timedOut && !signal?.aborted) {
+        throw new Error(
+          `Yi Agent did not answer within ${Math.round(timeoutMs / 1000)}s (${cwd || 'workspace list'}).`,
+        );
+      }
+      throw error;
     } finally {
-      server.stop();
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -80,7 +104,11 @@ export function createYiSessionImporter(driver, runtimeKit) {
     return threads.filter(importable);
   }
 
+  const TORN_READ = 'The Yi conversation changed while it was being read; reopen the import dialog.';
+
   // Pages backwards from the tail (`beforeItemId`) and reassembles oldest-first.
+  // Every exit must be a complete conversation: a truncated snapshot would be hashed
+  // and recorded as "imported", and a later re-import would never repair it.
   async function readAllItems(rpc, threadId, signal) {
     const pages = [];
     let before;
@@ -91,14 +119,17 @@ export function createYiSessionImporter(driver, runtimeKit) {
         limit: ITEM_PAGE_SIZE,
         ...(before ? { beforeItemId: before } : {}),
       });
+      if (page?.anchorMissing) throw new Error(TORN_READ);
       const batch = Array.isArray(page?.items) ? page.items : [];
       if (batch.length > 0) pages.push(batch);
-      if (!page?.hasOlder) break;
+      if (!page?.hasOlder) return pages.reverse().flat();
       const next = typeof page?.oldestItemId === 'string' ? page.oldestItemId : '';
-      if (!next || next === before || batch.length === 0) break;
+      if (!next || next === before || batch.length === 0) throw new Error(TORN_READ);
       before = next;
     }
-    return pages.reverse().flat();
+    throw new Error(
+      `The Yi conversation is longer than ${MAX_ITEM_PAGES} pages; open it in yi-agent and split it before importing.`,
+    );
   }
 
   function messagesFromItems(items) {
@@ -113,9 +144,23 @@ export function createYiSessionImporter(driver, runtimeKit) {
       if (!item || typeof item !== 'object') continue;
       if (item.type === 'userMessage' || item.type === 'userInterjection') {
         flushAssistant();
-        if (typeof item.text === 'string' && item.text.trim()) {
-          messages.push({ role: 'user', text: item.text });
+        const text = typeof item.text === 'string' ? item.text.trim() : '';
+        // yi-agent stores the prompt text separately from its images/attachments; an
+        // image-only turn has no text at all. The host only accepts text blocks, so
+        // keep the turn visible with placeholders instead of dropping it.
+        const notes = [];
+        const images = Array.isArray(item.images) ? item.images.length : 0;
+        if (images > 0) notes.push(images === 1 ? '[image]' : `[${images} images]`);
+        for (const attachment of Array.isArray(item.attachments) ? item.attachments : []) {
+          const name = typeof attachment?.name === 'string' && attachment.name
+            ? attachment.name
+            : typeof attachment?.path === 'string'
+              ? basename(attachment.path)
+              : '';
+          notes.push(name ? `[attachment: ${name}]` : '[attachment]');
         }
+        const body = [text, ...notes].filter(Boolean).join('\n');
+        if (body) messages.push({ role: 'user', text: body });
       } else if (item.type === 'reasoning' || item.type === 'thinking') {
         const text = typeof item.text === 'string' ? item.text.trim() : '';
         if (text) assistantBlocks.push({ type: 'reasoning', text });
@@ -183,14 +228,16 @@ export function createYiSessionImporter(driver, runtimeKit) {
           existing: true,
         };
         await emit(project);
+        let threads;
         try {
-          const threads = await listThreads(signal, workspace);
-          succeeded += 1;
-          for (const thread of threads) await emit(project, summary(thread, workspace));
+          threads = await listThreads(signal, workspace);
         } catch (error) {
           if (signal.aborted) throw error;
           firstError ??= error;
+          continue;
         }
+        succeeded += 1;
+        for (const thread of threads) await emit(project, summary(thread, workspace));
       }
       if (succeeded === 0 && firstError) throw firstError;
     },

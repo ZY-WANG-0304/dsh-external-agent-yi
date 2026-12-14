@@ -17,7 +17,7 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -32,7 +32,7 @@ const MIN_YI_VERSION = [0, 1, 20];
 // mid-append and drop the final assistant message from the persisted conversation
 // (which later `thread/resume` and session import would then miss). A short settle
 // window keeps the write durable; measured window is single-digit ms.
-const TURN_SETTLE_GRACE_MS = 120;
+export const TURN_SETTLE_GRACE_MS = 120;
 const YI_PLAN_DIRECTIVE =
   'Plan mode is active. Inspect the workspace and produce a clear, actionable implementation plan without modifying files or executing mutating commands. Wait for the user to disable Plan mode before making changes.';
 
@@ -193,7 +193,10 @@ function normalizeCatalogEntry(entry) {
 export function resolveYiHome(env = process.env) {
   const raw = typeof env.YI_AGENT_HOME === 'string' ? env.YI_AGENT_HOME.trim() : '';
   if (!raw) return join(homedir(), '.yi-agent');
-  return raw.endsWith('.yi-agent') ? raw : join(raw, '.yi-agent');
+  // `resolve` normalizes a trailing separator, so `/x/.yi-agent/` stays itself
+  // instead of becoming `/x/.yi-agent/.yi-agent`.
+  const normalized = resolve(raw);
+  return normalized.endsWith('.yi-agent') ? normalized : join(normalized, '.yi-agent');
 }
 
 /**
@@ -413,7 +416,7 @@ export function buildYiSpawnArgs(input) {
 }
 
 function parseYiVersion(value) {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(value || '').trim());
+  const match = /^\s*v?(\d+)\.(\d+)\.(\d+)/.exec(String(value || '').trim());
   if (!match) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
@@ -427,24 +430,53 @@ function isOlderYiVersion(value, minimum) {
   return false;
 }
 
+function turnErrorMessage(params) {
+  const raw = params?.error;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (raw && typeof raw === 'object') {
+    if (typeof raw.message === 'string' && raw.message.trim()) return raw.message.trim();
+    try {
+      return JSON.stringify(raw);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 /**
  * Turn a spawn/RPC failure into something a user can act on, without swallowing
  * aborts (the host must still see AbortError for a stopped turn).
+ *
+ * Deliberately narrow: yi-agent prefixes *all* of its stderr with `[app-server]`,
+ * so a bare "app-server" match would relabel every CLI crash as "not installed".
  * @param {unknown} error
+ * @param {{ cwd?: string }} [context]
  */
-export function describeYiLaunchError(error) {
-  if (error && typeof error === 'object' && error.name === 'AbortError') return error;
-  const message = error instanceof Error ? error.message : String(error ?? '');
+export function describeYiLaunchError(error, context = {}) {
+  if (error && typeof error === 'object' && (error.name === 'AbortError' || error.__yiHinted)) return error;
+  const failure = error instanceof Error ? error : new Error(String(error ?? ''));
+  const message = failure.message;
   const settingsHint = 'set the binary path in Settings -> External Agents';
-  if (/unexpected argument|unrecognized subcommand|unknown command|unexpected subcommand|app-server/i.test(message)) {
-    return new Error(
-      `${message} (yi-agent app-server is unavailable; upgrade yi-agent to >= ${TESTED_YI_VERSION} or ${settingsHint})`,
-    );
+  const alreadyExplained = message.includes(settingsHint) || message.includes('working directory');
+  let hint = '';
+  if (!alreadyExplained && (failure.code === 'ENOENT' || /^spawn .*ENOENT/.test(message))) {
+    const cwd = typeof context.cwd === 'string' ? context.cwd : '';
+    hint = cwd && !existsSync(cwd)
+      ? `the working directory ${cwd} no longer exists; reopen the workspace before running Yi Agent`
+      : `yi-agent is not installed or not on PATH; ${settingsHint}`;
+  } else if (
+    !alreadyExplained &&
+    /unexpected argument|unrecognized subcommand|unknown command|unexpected subcommand/i.test(message)
+  ) {
+    hint = `yi-agent app-server is unavailable; upgrade yi-agent (tested with ${TESTED_YI_VERSION}) or ${settingsHint}`;
   }
-  if (/ENOENT|not found|not installed|no such file/i.test(message)) {
-    return new Error(`${message} (yi-agent is not installed or not on PATH; ${settingsHint})`);
-  }
-  return error instanceof Error ? error : new Error(message);
+  if (!hint) return failure;
+  failure.message = `${message} (${hint})`;
+  try {
+    failure.__yiHinted = true;
+  } catch {}
+  return failure;
 }
 
 /**
@@ -495,9 +527,7 @@ export function createYiAgentDriver(options = {}) {
     },
     describeModel({ available }) {
       if (!available) return 'Local CLI (yi-agent — not installed or not on PATH)';
-      return serverVersion
-        ? `Local CLI (yi-agent ${serverVersion})`
-        : `Local CLI (${resolveBinary() || 'yi-agent'})`;
+      return serverVersion ? `Local CLI (yi-agent ${serverVersion})` : 'Local CLI (yi-agent)';
     },
     discoverModels: ({ onUpdate, onDone }) =>
       probeYiModels(resolveBinary, onUpdate, onDone, runtimeKit, options.modelsPath, (version) => {
@@ -525,6 +555,7 @@ export function createYiAgentDriver(options = {}) {
 
       let threadId = input.externalSessionId || '';
       let turnActive = false;
+      let committed = false;
       let activeTurnId = '';
       const toolItemById = new Map();
       const activeAgentMessageIds = new Set();
@@ -734,17 +765,22 @@ export function createYiAgentDriver(options = {}) {
             turnActive = false;
             activeTurnId = '';
             const status = String(msg.params?.status || '').toLowerCase();
-            const settle = (finish) => {
-              const timer = setTimeout(finish, TURN_SETTLE_GRACE_MS);
-              timer.unref?.();
-            };
+            const detail = turnErrorMessage(msg.params);
             if (status === 'failed' || status === 'error') {
-              settle(() => helpers.fail(new Error(msg.params?.error || 'Yi Agent turn failed')));
-            } else if (status === 'interrupted' || status === 'cancelled') {
-              settle(() => helpers.fail(new DOMException(msg.params?.error || 'Yi Agent turn interrupted', 'AbortError')));
-            } else {
-              settle(() => helpers.complete());
+              helpers.fail(new Error(detail || 'Yi Agent turn failed'));
+              return;
             }
+            if (status === 'interrupted' || status === 'cancelled') {
+              helpers.fail(new DOMException(detail || 'Yi Agent turn interrupted', 'AbortError'));
+              return;
+            }
+            // yi-agent broadcasts the completion before it appends the turn, and the host
+            // kills the process the moment `done` settles. Latch the outcome, then give
+            // the store a moment; a teardown in that window must not turn a completed
+            // turn into a failure.
+            committed = true;
+            const timer = setTimeout(() => helpers.complete(), TURN_SETTLE_GRACE_MS);
+            timer.unref?.();
           }
         },
       });
@@ -823,10 +859,20 @@ export function createYiAgentDriver(options = {}) {
         }
       };
 
-      boot().catch((error) => handle.fail(describeYiLaunchError(error)));
+      boot().catch((error) => handle.fail(error));
+
+      const done = handle.done.then(
+        () => undefined,
+        (error) => {
+          // A completion already reached us; the CLI/store may still be flushing when the
+          // host tears it down, and that must not be reported as a failed turn.
+          if (committed) return undefined;
+          throw describeYiLaunchError(error, { cwd: input.cwd });
+        },
+      );
 
       return {
-        done: handle.done,
+        done,
         async steer(text, attachments) {
           if (!turnActive || !threadId) return false;
           if ((Array.isArray(attachments) && attachments.length > 0) || !String(text || '').trim()) {

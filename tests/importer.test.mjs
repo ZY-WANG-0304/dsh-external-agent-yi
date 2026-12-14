@@ -11,12 +11,13 @@ import * as runtimeKit from 'dsh-external-agent-providers/runtime-kit';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(here, '..');
-
-const WORKSPACE_A = '/tmp/yi-import-a';
-const WORKSPACE_B = '/tmp/yi-import-b';
 const LONG_ITEM_COUNT = 950;
 
+// Workspaces live under the per-test temp dir: two concurrent `npm test` runs in
+// different worktrees must never share (or delete) fixtures.
 function createFakeYiAppServer(dir) {
+  const workspaceA = join(dir, 'yi-import-a');
+  const workspaceB = join(dir, 'yi-import-b');
   const scriptPath = join(dir, 'fake-yi-agent.mjs');
   const logPath = join(dir, 'rpc-log.jsonl');
   const script = `#!/usr/bin/env node
@@ -28,20 +29,23 @@ appendFileSync(logPath, JSON.stringify({ event: 'spawn', args: process.argv.slic
 const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
 
 const WORKSPACES = [
-  { path: ${JSON.stringify(WORKSPACE_A)}, exists: true, linked_to: null },
-  { path: ${JSON.stringify(WORKSPACE_B)}, exists: true, linked_to: null },
-  { path: '/tmp/yi-import-gone', exists: false, linked_to: null },
+  { path: ${JSON.stringify(workspaceA)}, exists: true, linked_to: null },
+  { path: ${JSON.stringify(workspaceB)}, exists: true, linked_to: null },
+  { path: ${JSON.stringify(join(dir, 'yi-import-gone'))}, exists: false, linked_to: null },
 ];
 
 const THREADS = {
-  [${JSON.stringify(WORKSPACE_A)}]: [
-    { thread_id: 'thread-new', title: 'Newest', cwd: ${JSON.stringify(WORKSPACE_A)}, updated_at: 300, model_ref: 'yi/alpha' },
-    { thread_id: 'thread-old', title: 'Older', cwd: ${JSON.stringify(WORKSPACE_A)}, updated_at: 100, model: 'fallback-model' },
-    { thread_id: 'thread-lead', title: 'Lead', cwd: ${JSON.stringify(WORKSPACE_A)}, updated_at: 200, role: 'lead' },
-    { thread_id: 'thread-card', title: 'Card', cwd: ${JSON.stringify(WORKSPACE_A)}, updated_at: 250, driver_project: '/tmp/card-project' },
-    { thread_id: 'thread-long', title: 'Long', cwd: ${JSON.stringify(WORKSPACE_A)}, updated_at: 150 },
+  [${JSON.stringify(workspaceA)}]: [
+    { thread_id: 'thread-new', title: 'Newest', cwd: ${JSON.stringify(workspaceA)}, updated_at: 300, model_ref: 'yi/alpha' },
+    { thread_id: 'thread-old', title: 'Older', cwd: ${JSON.stringify(workspaceA)}, updated_at: 100, model: 'fallback-model' },
+    { thread_id: 'thread-lead', title: 'Lead', cwd: ${JSON.stringify(workspaceA)}, updated_at: 200, role: 'lead' },
+    { thread_id: 'thread-card', title: 'Card', cwd: ${JSON.stringify(workspaceA)}, updated_at: 250, driver_project: '/tmp/card-project' },
+    { thread_id: 'thread-long', title: 'Long', cwd: ${JSON.stringify(workspaceA)}, updated_at: 150 },
+    { thread_id: 'thread-media', title: 'Media', cwd: ${JSON.stringify(workspaceA)}, updated_at: 175 },
+    { thread_id: 'thread-torn-anchor', title: 'Torn anchor', cwd: ${JSON.stringify(workspaceA)}, updated_at: 50 },
+    { thread_id: 'thread-torn-empty', title: 'Torn empty', cwd: ${JSON.stringify(workspaceA)}, updated_at: 40 },
   ],
-  [${JSON.stringify(WORKSPACE_B)}]: [],
+  [${JSON.stringify(workspaceB)}]: [],
 };
 
 function longItems() {
@@ -58,6 +62,16 @@ const ITEMS = {
     { type: 'thinking', id: 't1', text: 'pondering' },
     { type: 'toolCall', id: 'tc1', call_id: 'call-1', name: 'bash', input: { command: 'ls' }, status: 'completed', result: 'a\\nb' },
     { type: 'agentMessage', id: 'a1', text: 'done' },
+  ],
+  'thread-media': [
+    {
+      type: 'userMessage',
+      id: 'm1',
+      text: '',
+      images: [{ path: '/tmp/pic.png', media_type: 'image/png', size: 12 }],
+      attachments: [{ name: 'spec.pdf', path: '/tmp/spec.pdf', size: 99 }],
+    },
+    { type: 'agentMessage', id: 'm2', text: 'read it' },
   ],
   'thread-long': longItems(),
   'thread-old': [],
@@ -105,8 +119,18 @@ rl.on('line', (line) => {
     return;
   }
   if (msg.method === 'thread/readItems') {
-    const items = ITEMS[msg.params.threadId] ?? [];
-    send({ jsonrpc: '2.0', id: msg.id, result: pageItems(items, msg.params) });
+    const threadId = msg.params.threadId;
+    if (threadId === 'thread-torn-anchor') {
+      // The server rewrote the log under us: the anchor no longer exists.
+      send({ jsonrpc: '2.0', id: msg.id, result: { items: [], hasOlder: false, oldestItemId: null, anchorMissing: true, totalCount: 5 } });
+      return;
+    }
+    if (threadId === 'thread-torn-empty') {
+      // hasOlder but nothing returned: never a complete conversation.
+      send({ jsonrpc: '2.0', id: msg.id, result: { items: [], hasOlder: true, oldestItemId: 'ghost', totalCount: 5 } });
+      return;
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: pageItems(ITEMS[threadId] ?? [], msg.params) });
     return;
   }
   send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found: ' + msg.method } });
@@ -114,23 +138,28 @@ rl.on('line', (line) => {
 `;
   writeFileSync(scriptPath, script, { mode: 0o755 });
   chmodSync(scriptPath, 0o755);
-  return { scriptPath, logPath };
+  return { scriptPath, logPath, workspaceA, workspaceB };
 }
 
-function spawns(logPath) {
-  if (!existsSync(logPath)) return 0;
-  return readFileSync(logPath, 'utf8')
-    .split('\n')
-    .filter((line) => line.includes('"event":"spawn"'))
-    .length;
+function logLines(logPath) {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+function countRpc(logPath, method) {
+  return logLines(logPath).filter((entry) => entry.event === 'rx' && entry.method === method).length;
+}
+
+function countSpawns(logPath) {
+  return logLines(logPath).filter((entry) => entry.event === 'spawn').length;
 }
 
 test('session importer lists workspaces, streams sessions, and reads full conversations', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'yi-importer-'));
-  mkdirSync(WORKSPACE_A, { recursive: true });
-  mkdirSync(WORKSPACE_B, { recursive: true });
   try {
-    const { scriptPath, logPath } = createFakeYiAppServer(tmp);
+    const { scriptPath, logPath, workspaceA, workspaceB } = createFakeYiAppServer(tmp);
+    mkdirSync(workspaceA, { recursive: true });
+    mkdirSync(workspaceB, { recursive: true });
     const driver = createYiAgentDriver({ binaryPath: scriptPath, runtimeKit });
     const importer = createYiSessionImporter(driver, runtimeKit);
     const signal = new AbortController().signal;
@@ -141,25 +170,28 @@ test('session importer lists workspaces, streams sessions, and reads full conver
 
     // --- listProjects: only existing workspaces
     const projects = await importer.listProjects({ signal });
-    assert.deepEqual(projects.map((project) => project.id), [WORKSPACE_A, WORKSPACE_B]);
+    assert.deepEqual(projects.map((project) => project.id), [workspaceA, workspaceB]);
     assert.equal(projects[0].title, 'yi-import-a');
-    assert.equal(projects[0].path, WORKSPACE_A);
+    assert.equal(projects[0].path, workspaceA);
 
     // --- listSessions: one stable page, newest first, lead/card threads excluded
-    const listed = await importer.listSessions({ projectId: WORKSPACE_A, signal });
+    const listed = await importer.listSessions({ projectId: workspaceA, signal });
     assert.equal(listed.cursor, null);
     assert.deepEqual(listed.sessions.map((session) => session.externalSessionId), [
       'thread-new',
+      'thread-media',
       'thread-long',
       'thread-old',
+      'thread-torn-anchor',
+      'thread-torn-empty',
     ]);
-    assert.equal(listed.sessions[0].id, JSON.stringify([WORKSPACE_A, 'thread-new']));
+    assert.equal(listed.sessions[0].id, JSON.stringify([workspaceA, 'thread-new']));
     assert.equal(listed.sessions[0].model, 'yi/alpha');
-    assert.equal(listed.sessions[2].model, 'fallback-model');
+    assert.equal(listed.sessions[3].model, 'fallback-model');
 
     // --- readSession: paged read reassembles oldest-first and maps blocks
     const snapshot = await importer.readSession({
-      sessionId: JSON.stringify([WORKSPACE_A, 'thread-new']),
+      sessionId: JSON.stringify([workspaceA, 'thread-new']),
       signal,
     });
     assert.equal(snapshot.externalSessionId, 'thread-new');
@@ -181,9 +213,19 @@ test('session importer lists workspaces, streams sessions, and reads full conver
       },
     ]);
 
+    // --- image/attachment-only turns stay visible with placeholders
+    const media = await importer.readSession({
+      sessionId: JSON.stringify([workspaceA, 'thread-media']),
+      signal,
+    });
+    assert.deepEqual(media.messages, [
+      { role: 'user', text: '[image]\n[attachment: spec.pdf]' },
+      { role: 'assistant', blocks: [{ type: 'text', text: 'read it' }] },
+    ]);
+
     // --- long conversation is read across multiple pages without losing order
     const longSnapshot = await importer.readSession({
-      sessionId: JSON.stringify([WORKSPACE_A, 'thread-long']),
+      sessionId: JSON.stringify([workspaceA, 'thread-long']),
       signal,
     });
     const texts = longSnapshot.messages.flatMap((message) =>
@@ -192,6 +234,16 @@ test('session importer lists workspaces, streams sessions, and reads full conver
     assert.equal(texts[0], 'line-0');
     assert.equal(texts.at(-1), `line-${LONG_ITEM_COUNT - 1}`);
     assert.deepEqual(texts.slice(0, 3), ['line-0', 'line-1', 'line-2']);
+
+    // --- a torn read must fail loudly, never import a truncated conversation
+    await assert.rejects(
+      importer.readSession({ sessionId: JSON.stringify([workspaceA, 'thread-torn-anchor']), signal }),
+      /changed while it was being read/,
+    );
+    await assert.rejects(
+      importer.readSession({ sessionId: JSON.stringify([workspaceA, 'thread-torn-empty']), signal }),
+      /changed while it was being read/,
+    );
 
     // --- scan streams projects then their sessions
     const emitted = [];
@@ -202,22 +254,24 @@ test('session importer lists workspaces, streams sessions, and reads full conver
       },
     });
     assert.deepEqual(emitted.filter((entry) => entry.session === null).map((entry) => entry.project), [
-      WORKSPACE_A,
-      WORKSPACE_B,
+      workspaceA,
+      workspaceB,
     ]);
     assert.deepEqual(emitted.filter((entry) => entry.session !== null).map((entry) => entry.session), [
       'thread-new',
       'thread-old',
       'thread-long',
+      'thread-media',
+      'thread-torn-anchor',
+      'thread-torn-empty',
     ]);
 
-    // --- workspace list is cached: 5 calls above must not spawn 5 extra processes
-    // listProjects(1) + listSessions(1) + scan(1) + long read(1) + short read(1)
-    assert.ok(spawns(logPath) <= 6, `unexpected spawn count: ${spawns(logPath)}`);
+    // --- workspace/list is cached for the dialog instead of spawning per call
+    assert.equal(countRpc(logPath, 'workspace/list'), 1, 'workspace/list must be cached');
+    assert.ok(countRpc(logPath, 'thread/readItems') >= 5);
+    assert.ok(countSpawns(logPath) <= 12, `unexpected spawn count: ${countSpawns(logPath)}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
-    rmSync(WORKSPACE_A, { recursive: true, force: true });
-    rmSync(WORKSPACE_B, { recursive: true, force: true });
   }
 });
 
