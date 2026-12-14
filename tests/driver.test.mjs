@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,8 +11,11 @@ import {
   buildYiInputBlocks,
   buildYiSpawnArgs,
   createYiAgentDriver,
+  TURN_SETTLE_GRACE_MS,
+  describeYiLaunchError,
   extractEffortList,
   readYiModelsCatalog,
+  resolveYiHome,
 } from '../src/driver.mjs';
 import * as runtimeKit from 'dsh-external-agent-providers/runtime-kit';
 
@@ -113,11 +116,22 @@ rl.on('line', (line) => {
     const promptText = (msg.params?.input || []).filter(b => b.type === 'text').map(b => b.text).join('\\n');
     const scenario = promptText.includes('PLAN_TEST')
       ? 'plan'
-      : promptText.includes('STEER_TEST')
-        ? 'steer'
-        : promptText.includes('RESUME_TEST')
-          ? 'resume'
-          : 'normal';
+      : promptText.includes('EXIT_AFTER')
+        ? 'exit-after'
+        : promptText.includes('EXIT_MID')
+          ? 'exit-mid'
+          : promptText.includes('STEER_TEST')
+            ? 'steer'
+            : promptText.includes('RESUME_TEST')
+              ? 'resume'
+              : 'normal';
+
+    if (scenario === 'exit-mid') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { turn_id: turnId } });
+      send({ jsonrpc: '2.0', method: 'turn/started', params: { thread_id: activeThread, turn_id: turnId } });
+      setTimeout(() => process.exit(3), 30);
+      return;
+    }
 
     (async () => {
       if (scenario === 'resume') {
@@ -128,6 +142,7 @@ rl.on('line', (line) => {
         send({ jsonrpc: '2.0', method: 'item/delta', params: { thread_id: activeThread, item_id: 'msg-2', delta: 'Resumed reply' } });
         send({ jsonrpc: '2.0', method: 'item/completed', params: { thread_id: activeThread, item: { type: 'agentMessage', id: 'msg-2', text: 'Resumed reply' } } });
         send({ jsonrpc: '2.0', method: 'turn/completed', params: { thread_id: activeThread, turn_id: turnId, status: 'completed' } });
+        if (scenario === 'exit-after') setTimeout(() => process.exit(3), 20);
         return;
       }
       send({ jsonrpc: '2.0', method: 'thread/reasoningDelta', params: { thread_id: activeThread, text: 'Checking repo...', kind: 'Summary' } });
@@ -527,4 +542,203 @@ rl.on('line', (line) => {
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+
+test('setBinaryPath repoints the driver and describeModel reports the live server version', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-setpath-'));
+  try {
+    const first = join(tmp, 'yi-agent-first');
+    const second = join(tmp, 'yi-agent-second');
+    for (const candidate of [first, second]) {
+      writeFileSync(candidate, '#!/bin/sh\nexit 1\n');
+      chmodSync(candidate, 0o755);
+    }
+    const { scriptPath } = createFakeYiAppServer(tmp);
+    const driver = createYiAgentDriver({ binaryPath: first, runtimeKit });
+    assert.equal(driver.getBinaryPath(), first);
+    assert.equal(typeof driver.setBinaryPath, 'function', 'v0.2.0 requires setBinaryPath for Settings path editing');
+    driver.setBinaryPath(second);
+    assert.equal(driver.getBinaryPath(), second);
+    driver.setBinaryPath(scriptPath);
+    assert.equal(driver.getBinaryPath(), scriptPath);
+    assert.match(driver.describeModel({ available: true }), /yi-agent/);
+    await new Promise((resolve) => {
+      driver.discoverModels({ onUpdate() {}, onDone: resolve });
+    });
+    assert.equal(driver.describeModel({ available: true }), 'Local CLI (yi-agent 0.1.20)');
+    assert.match(driver.describeModel({ available: false }), /not installed/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('readYiModelsCatalog resolves the instance home from YI_AGENT_HOME', () => {
+  const previous = process.env.YI_AGENT_HOME;
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-home-'));
+  try {
+    assert.equal(resolveYiHome({}), join(homedir(), '.yi-agent'));
+    assert.equal(resolveYiHome({ YI_AGENT_HOME: tmp }), join(tmp, '.yi-agent'));
+    assert.equal(resolveYiHome({ YI_AGENT_HOME: join(tmp, '.yi-agent') }), join(tmp, '.yi-agent'));
+
+    mkdirSync(join(tmp, '.yi-agent'), { recursive: true });
+    writeFileSync(
+      join(tmp, '.yi-agent', 'models.json'),
+      JSON.stringify({ models: [{ name: 'home/model', model: 'wire-model' }] }),
+    );
+    process.env.YI_AGENT_HOME = tmp;
+    const models = readYiModelsCatalog();
+    assert.equal(models[0].id, 'home/model');
+    assert.equal(models[0].name, 'home/model');
+  } finally {
+    if (previous === undefined) delete process.env.YI_AGENT_HOME;
+    else process.env.YI_AGENT_HOME = previous;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('default reasoning efforts cover the full yi-agent tier list', () => {
+  const driver = createYiAgentDriver({ runtimeKit });
+  assert.deepEqual(driver.defaultReasoningEfforts, [
+    'none',
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+  ]);
+});
+
+test('describeYiLaunchError adds an actionable hint and preserves aborts', () => {
+  const wrapped = describeYiLaunchError(new Error("unexpected argument 'app-server' found"));
+  assert.match(wrapped.message, /unexpected argument/);
+  assert.match(wrapped.message, /Settings -> External Agents/);
+  assert.match(wrapped.message, /0\.1\.21/);
+
+  const missing = describeYiLaunchError(new Error('spawn yi-agent ENOENT'));
+  assert.match(missing.message, /not installed or not on PATH/);
+
+  const abort = new DOMException('stopped', 'AbortError');
+  assert.equal(describeYiLaunchError(abort), abort);
+});
+
+
+test('turn completion waits for the final persist before the process is torn down', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-settle-'));
+  try {
+    const { scriptPath } = createFakeYiAppServer(tmp);
+    const driver = createYiAgentDriver({ binaryPath: scriptPath, runtimeKit });
+    let lastEventAt = 0;
+    const handle = driver.startTurn(
+      {
+        cwd: tmp,
+        permission: 'default',
+        planMode: false,
+        prompt: 'SETTLE_TEST',
+        model: 'yi/deepseek-reasoner',
+        signal: new AbortController().signal,
+      },
+      {
+        emit(event) {
+          if (event?.type === 'text_delta' || event?.type === 'activity') lastEventAt = Date.now();
+        },
+        async request() {
+          return { kind: 'approval', allow: true };
+        },
+      },
+    );
+    await handle.done;
+    const gap = Date.now() - lastEventAt;
+    // yi-agent broadcasts turn/completed before it appends the turn; the driver must
+    // keep the child alive long enough for that append (regression: instant teardown
+    // dropped the last assistant message ~25% of the time).
+    assert.ok(gap >= 100, `turn settled only ${gap}ms after the last event; persist grace missing`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('a CLI exit after turn/completed still resolves the turn', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-exit-after-'));
+  try {
+    const { scriptPath } = createFakeYiAppServer(tmp);
+    const driver = createYiAgentDriver({ binaryPath: scriptPath, runtimeKit });
+    const handle = driver.startTurn(
+      {
+        cwd: tmp,
+        permission: 'default',
+        planMode: false,
+        prompt: 'EXIT_AFTER',
+        model: 'yi/deepseek-reasoner',
+        signal: new AbortController().signal,
+      },
+      {
+        emit() {},
+        async request() {
+          return { kind: 'approval', allow: true };
+        },
+      },
+    );
+    // The commit is latched when turn/completed arrives; the CLI dying during the
+    // settle window must not be reported as a failed turn.
+    await handle.done;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a CLI death before completion still fails the turn', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'yi-exit-mid-'));
+  try {
+    const { scriptPath } = createFakeYiAppServer(tmp);
+    const driver = createYiAgentDriver({ binaryPath: scriptPath, runtimeKit });
+    const handle = driver.startTurn(
+      {
+        cwd: tmp,
+        permission: 'default',
+        planMode: false,
+        prompt: 'EXIT_MID',
+        model: 'yi/deepseek-reasoner',
+        signal: new AbortController().signal,
+      },
+      { emit() {}, async request() { return { kind: 'approval', allow: true }; } },
+    );
+    await assert.rejects(handle.done, /exited with code 3/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('launch-error hints are narrow and idempotent', () => {
+  // yi-agent prefixes every stderr line with [app-server]; that must NOT be read as
+  // "the app-server subcommand is missing".
+  const persistFailure = new Error('[app-server] failed to persist turn t1: database is locked');
+  assert.equal(describeYiLaunchError(persistFailure), persistFailure);
+  assert.doesNotMatch(persistFailure.message, /Settings -> External Agents/);
+
+  // A missing working directory is a workspace problem, not a binary problem.
+  const chdir = describeYiLaunchError(new Error('spawn /opt/homebrew/bin/yi-agent ENOENT'), {
+    cwd: join(tmpdir(), 'yi-definitely-missing-workspace'),
+  });
+  assert.match(chdir.message, /working directory .* no longer exists/);
+  assert.doesNotMatch(chdir.message, /not installed/);
+
+  // A genuine missing binary keeps the install hint, and wrapping twice is a no-op.
+  const missing = describeYiLaunchError(new Error('spawn yi-agent ENOENT'));
+  assert.match(missing.message, /not installed or not on PATH/);
+  const again = describeYiLaunchError(missing);
+  assert.equal(again, missing);
+  assert.equal(again.message.match(/Settings -> External Agents/g).length, 1);
+
+  // The subcommand case still gets its own hint.
+  const oldCli = describeYiLaunchError(new Error("unexpected argument 'app-server' found"));
+  assert.match(oldCli.message, /app-server is unavailable/);
+});
+
+test('the persist grace stays above the measured requirement', () => {
+  // Measured with yi-agent 0.1.21: the append lands within single-digit ms, but
+  // settling immediately lost the final message in ~25% of turns. Keep a margin.
+  assert.ok(TURN_SETTLE_GRACE_MS >= 50, `grace too small: ${TURN_SETTLE_GRACE_MS}ms`);
 });
